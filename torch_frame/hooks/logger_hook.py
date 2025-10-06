@@ -87,7 +87,7 @@ class LoggerHook(HookBase):
             else:
                 keys_dict["train_"].add(key)
 
-        process_string = f"Epoch: [{self.trainer.epoch}][{self.trainer.inner_iter}/{self.trainer.epoch_len - 1}]"
+        process_string = f"Epoch: [{self.trainer.epoch}][{self.trainer.inner_iter + 1}/{self.trainer.epoch_len}]"
 
         space = " " * 2
         logger.info("----------")
