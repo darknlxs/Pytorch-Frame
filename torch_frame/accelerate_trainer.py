@@ -7,7 +7,7 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from typing import Optional, Union, List, Dict, Any
-from .trainer import Trainer, MetricStorage, EMA, ProgressBar
+from .trainer import Trainer, EMA, ProgressBar, logger
 from .hooks import HookBase
 from .utils.misc import get_workspace
 from .lr_scheduler import LRWarmupScheduler
@@ -52,12 +52,9 @@ class AccelerateTrainer(Trainer):
             create_new_dir: Optional[str] = "time_s",
             accelerator: Accelerator = None,
     ):
-        self.work_dir = get_workspace(work_dir, create_new_dir)
         if accelerator is None:
-            accelerator_project_config = ProjectConfiguration(project_dir=self.work_dir, logging_dir=self.work_dir)
             self.accelerator = Accelerator(
                 mixed_precision=mixed_precision,
-                project_config=accelerator_project_config,
                 gradient_accumulation_steps=gradient_accumulation_steps
             )
         elif isinstance(accelerator, Accelerator):
@@ -65,53 +62,48 @@ class AccelerateTrainer(Trainer):
         else:
             raise ValueError("accelerator传入类型不对!")
 
+        # 原Trainer的amp被具体精度类型替代
         self.weight_dtype = torch.float32
         if self.accelerator.mixed_precision == "fp16":
             self.weight_dtype = torch.float16
         elif self.accelerator.mixed_precision == "bf16":
             self.weight_dtype = torch.bfloat16
 
-        self.model = model
+        super().__init__(
+            model, optimizer, lr_scheduler, data_loader, max_epochs, work_dir, clip_grad_norm,
+            warmup_method=warmup_method, warmup_iters=warmup_iters, warmup_factor=warmup_factor, hooks=hooks,
+            use_ema=use_ema, ema_decay=ema_decay, hook_only_main_gpu=hook_only_main_gpu, create_new_dir=create_new_dir
+        )
+
+    def _set_model_ema(self, use_ema, ema_decay):
+        model_ema = None
         if use_ema:
-            warnings.warn("accelerate版暂不支持ema, 敬请期待")
-            self.model_ema = EMA(self.model_or_module, ema_decay)
-        else:
-            self.model_ema = None
-        self.optimizer = optimizer
-        # convert epoch-based scheduler to iteration-based scheduler
+            self.logger_print("accelerate版暂不支持ema, 敬请期待", logger.warning)
+            model_ema = EMA(self.model_or_module, ema_decay)
+        return model_ema
+
+    def _set_amp(self, enable_amp):
+        # 使用accelerate后无需手动设置amp
+        pass
+
+    def _created_lr_scheduler(self, lr_scheduler, warmup_method, warmup_iters, warmup_factor):
+        num_steps_per_epoch = len(self.data_loader)
         if isinstance(lr_scheduler, str):
             from diffusers.optimization import get_scheduler
             if warmup_method is not None:
                 self.logger_print("当`lr_scheduler`输入str类型时, `warmup_method`参数失效", warnings.warn)
-            max_train_steps = max_epochs * len(data_loader)
-            self.lr_scheduler = get_scheduler(
+            max_train_steps = self.max_epochs * num_steps_per_epoch
+            lr_scheduler_object = get_scheduler(
                 lr_scheduler,
-                optimizer=optimizer,
+                optimizer=self.optimizer,
                 num_warmup_steps=warmup_iters * self.accelerator.num_processes,
                 num_training_steps=max_train_steps * self.accelerator.num_processes,
             )
         else:
-            self.lr_scheduler = LRWarmupScheduler(
-                lr_scheduler, len(data_loader), warmup_method, warmup_iters, warmup_factor
+            lr_scheduler_object = LRWarmupScheduler(
+                lr_scheduler, num_steps_per_epoch, warmup_method, warmup_iters, warmup_factor
             )
-        self.data_loader = data_loader
-        self.metric_storage = MetricStorage()
-
-        # counters
-        self.inner_iter: int = -1  # [0, epoch_len - 1]
-        self.epoch: int = -1  # [0, max_epochs - 1]
-        self.start_epoch = 0  # [0, max_epochs - 1]
-        self.max_epochs = max_epochs
-
-        self._hooks: List[HookBase] = []
-        self._clip_grad_norm = clip_grad_norm
-
-        if not hook_only_main_gpu or self.accelerator.is_main_process:
-            if hooks is None:
-                hooks = self._build_default_hooks()
-            self.register_hooks(hooks)
-
-        self.info_params = []
+        return lr_scheduler_object
 
     def prepare_model(self):
         """如果有多个模型的话可以在这里重写方法"""
@@ -225,7 +217,7 @@ class AccelerateTrainer(Trainer):
             return self.accelerator.unwrap_model(self.model)
         return self.model
 
-
     def check_main(self):
         """判断是否为主进程, 对于单卡来说永远是True, 对于多卡来说只有一个主进程"""
         return self.accelerator.is_main_process
+

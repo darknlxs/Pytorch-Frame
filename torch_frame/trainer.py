@@ -92,6 +92,7 @@ class Trainer:
             hooks: Optional[List[HookBase]] = None,
             use_ema: bool = False,
             ema_decay: float = 0.9999,
+            hook_only_main_gpu: bool = True,
             create_new_dir: Optional[str] = "time_s"
     ):
         logger.setLevel(logging.INFO)
@@ -99,15 +100,7 @@ class Trainer:
         self.work_dir = get_workspace(work_dir, create_new_dir)
 
         self.model = model
-        if use_ema:
-            self.model_ema = EMA(self.model_or_module, ema_decay)
-        else:
-            self.model_ema = None
-        self.optimizer = optimizer
-        # convert epoch-based scheduler to iteration-based scheduler
-        self.lr_scheduler = LRWarmupScheduler(
-            lr_scheduler, len(data_loader), warmup_method, warmup_iters, warmup_factor
-        )
+        self.model_ema = self._set_model_ema(use_ema, ema_decay)
         self.data_loader = data_loader
         self.metric_storage = MetricStorage()
 
@@ -117,8 +110,41 @@ class Trainer:
         self.start_epoch = 0  # [0, max_epochs - 1]
         self.max_epochs = max_epochs
 
+        self.optimizer = self._create_optimizer(optimizer)
+        self.lr_scheduler = self._created_lr_scheduler(lr_scheduler, warmup_method, warmup_iters, warmup_factor)
+
         self._hooks: List[HookBase] = []
         self._clip_grad_norm = clip_grad_norm
+        self._enable_amp = None
+        self._grad_scaler = None
+        self._set_amp(enable_amp)
+
+        self._set_hooks(hooks, hook_only_main_gpu)
+        self.info_params = []
+
+    def _set_model_ema(self, use_ema, ema_decay):
+        model_ema = None
+        if use_ema:
+            model_ema = EMA(self.model_or_module, ema_decay)
+        return model_ema
+
+    def _create_optimizer(self, optimizer):
+        return optimizer
+
+    def _created_lr_scheduler(self, lr_scheduler, warmup_method, warmup_iters, warmup_factor):
+        lr_scheduler_object = LRWarmupScheduler(
+            lr_scheduler, len(self.data_loader), warmup_method, warmup_iters, warmup_factor
+        )
+        return lr_scheduler_object
+
+    def _set_hooks(self, hooks, hook_only_main_gpu):
+        if not hook_only_main_gpu or self.check_main():
+            if hooks is None:
+                hooks = self._build_default_hooks()
+            self.register_hooks(hooks)
+
+    def _set_amp(self, enable_amp):
+        """设置混合精度"""
         if not torch.cuda.is_available():
             enable_amp = False
             self.logger_print("torch环境无法使用cuda, AMP无法使用", logger.warning)
@@ -127,16 +153,6 @@ class Trainer:
         if self._enable_amp:
             self.logger_print("自动混合精度 (AMP) 训练")
             self._grad_scaler = GradScaler()
-
-        self.rank = get_rank()
-        if hooks is None:
-            self.register_hooks(self._build_default_hooks())
-        elif self.rank != 0:
-            self.logger_print(f"{self.rank}号卡也被传入了hook, 将被自动忽略", logger.warning)
-        else:
-            self.register_hooks(hooks)
-
-        self.info_params = []
 
     def log_param(self, *args, **kwargs):
         """打印信息到logger上"""
