@@ -62,4 +62,9 @@ class HistoryBuffer:
         return self.avg > other
 
     def __str__(self):
-        return str(round(self.avg, 4))
+        avg = self.avg
+        if avg < 1e-13:
+            return "0"
+        elif avg < 1e-4:
+            return f"{avg:.1e}"
+        return f"{avg:.4f}"
